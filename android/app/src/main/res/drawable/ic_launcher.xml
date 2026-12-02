@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ícone do app: celular com fone de suporte. Pode trocar por um PNG da empresa. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#1F6FEB" android:pathData="M54,4a50,50 0,1 1,0 100a50,50 0,1 1,0 -100z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M40,24h28a5,5 0,0 1,5 5v50a5,5 0,0 1,-5 5h-28a5,5 0,0 1,-5 -5v-50a5,5 0,0 1,5 -5z"/>
+    <path android:fillColor="#1F6FEB" android:pathData="M40,32h28v40h-28z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M54,40a10,10 0,0 1,10 10v6h-4v-6a6,6 0,0 0,-12 0v6h-4v-6a10,10 0,0 1,10 -10zM44,55h5v9h-5zM59,55h5v9h-5z"/>
+</vector>

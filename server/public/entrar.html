@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{COMPANY_NAME}} · Suporte</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f4f5f7; color: #1d2433; }
+  .wrap { max-width: 440px; margin: 0 auto; padding: 28px 20px 40px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .muted { color: #6b7385; }
+  .card { background: #fff; border: 1px solid #e3e6ec; border-radius: 16px; padding: 20px; margin-top: 18px; }
+  .btn { display: block; text-align: center; text-decoration: none; font-weight: 700; padding: 16px; border-radius: 12px; font-size: 18px; }
+  .btn.primary { background: #1f6feb; color: #fff; }
+  .btn.secondary { background: #fff; color: #1f6feb; border: 2px solid #1f6feb; margin-top: 12px; }
+  ol { padding-left: 22px; margin: 8px 0 0; }
+  li { margin: 6px 0; }
+  .code { font-size: 28px; font-weight: 800; letter-spacing: .15em; }
+  .hidden { display: none; }
+  .note { font-size: 14px; background: #fff8e6; border: 1px solid #f1dca6; border-radius: 10px; padding: 10px 12px; margin-top: 14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>{{COMPANY_NAME}}</h1>
+  <div class="muted">Atendimento de suporte · código <b>{{CODE}}</b></div>
+
+  <!-- Link inválido -->
+  <div id="invalid" class="card hidden">
+    <b>Este link expirou ou não é mais válido.</b>
+    <p class="muted">Peça um novo link para quem está te atendendo.</p>
+  </div>
+
+  <!-- Android -->
+  <div id="android" class="hidden">
+    <div class="card" id="haveApp">
+      <p style="margin-top:0">Toque no botão abaixo para mostrar sua tela para o suporte. Na janela que abrir, escolha <b>Tela inteira</b> (se aparecer) e toque em <b>Iniciar agora</b>. Você pode parar quando quiser.</p>
+      <a class="btn primary" href="{{INTENT_URL}}">Iniciar suporte</a>
+      <a class="btn secondary" href="{{APK_LINK}}">Ainda não tenho o aplicativo</a>
+    </div>
+
+    <div class="card" id="install">
+      <b>Primeira vez? Instale o aplicativo (só uma vez):</b>
+      <ol>
+        <li>Toque em <b>Baixar aplicativo</b>.</li>
+        <li>Abra o arquivo baixado. Se o celular pedir, toque em <b>Configurações</b> e ative <b>Permitir desta fonte</b>.</li>
+        <li>Toque em <b>Instalar</b>.</li>
+        <li>Volte para esta página e toque em <b>Iniciar suporte</b>.</li>
+      </ol>
+      <a class="btn primary" style="margin-top:14px" href="{{APK_LINK}}">Baixar aplicativo</a>
+      <div class="note">Se o Google Play Protect mostrar um aviso, toque em <b>Mais detalhes</b> e depois em <b>Instalar mesmo assim</b>. O aplicativo é da própria empresa.</div>
+    </div>
+
+    <div class="card">
+      <b>Se o aplicativo pedir um código, digite:</b>
+      <div class="code">{{CODE}}</div>
+    </div>
+  </div>
+
+  <!-- iPhone -->
+  <div id="ios" class="card hidden">
+    <b>Você está usando um iPhone.</b>
+    <p>A Apple não permite este tipo de aplicativo, mas dá para mostrar sua tela por chamada de vídeo:</p>
+    <ol>
+      <li>Ligue por vídeo no <b>WhatsApp</b> para quem está te atendendo.</li>
+      <li>Durante a chamada, toque no ícone de <b>compartilhar tela</b> (retângulo com uma seta).</li>
+      <li>Toque em <b>Iniciar transmissão</b>.</li>
+    </ol>
+  </div>
+
+  <!-- Computador -->
+  <div id="desktop" class="card hidden">
+    <b>Abra este link no seu celular.</b>
+    <p class="muted">Você pode enviá-lo para você mesmo pelo WhatsApp ou ler este endereço no celular:</p>
+    <div style="word-break:break-all;font-weight:600" id="here"></div>
+  </div>
+</div>
+
+<script>
+  var valid = "{{VALID}}" === "1";
+  var ua = navigator.userAgent || "";
+  var isAndroid = /Android/i.test(ua);
+  var isIOS = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  var semApp = /[?&]semapp=1/.test(location.search);
+
+  if (!valid) document.getElementById("invalid").classList.remove("hidden");
+  else if (isAndroid) {
+    document.getElementById("android").classList.remove("hidden");
+    // Se o Android voltou para cá porque o app não está instalado, mostra a instalação primeiro
+    if (semApp) {
+      var inst = document.getElementById("install");
+      inst.parentNode.insertBefore(inst, document.getElementById("haveApp"));
+    }
+  } else if (isIOS) document.getElementById("ios").classList.remove("hidden");
+  else {
+    document.getElementById("desktop").classList.remove("hidden");
+    document.getElementById("here").textContent = location.origin + location.pathname;
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+# Configuração para hospedar o servidor no Render (render.com) com um clique: New > Blueprint
+services:
+  - type: web
+    name: suporte-remoto
+    runtime: node
+    rootDir: server
+    plan: free
+    buildCommand: npm ci
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: APK_URL
+        sync: false
+      - key: COMPANY_NAME
+        value: Suporte Remoto

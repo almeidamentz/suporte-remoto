@@ -1,0 +1,17 @@
+{
+  "name": "suporte-remoto-servidor",
+  "version": "1.0.0",
+  "description": "Servidor do Suporte Remoto",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "ws": "^8.23.1"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "private": true
+}
