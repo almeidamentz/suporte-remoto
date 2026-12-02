@@ -1,0 +1,61 @@
+# Gera o aplicativo Android (APK) automaticamente no GitHub e publica em "Releases".
+name: Gerar APK
+
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", ".github/workflows/gerar-apk.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Preparar chave de assinatura
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/keystore.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Segredo KEYSTORE_BASE64 não configurado. O APK sairá com assinatura temporária."
+          fi
+
+      - name: Compilar
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: suporte
+          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          gradle -p android assembleRelease --no-daemon \
+            -PserverUrl="${{ vars.SERVER_URL }}" \
+            -PversionCode="${{ github.run_number }}"
+          cp android/app/build/outputs/apk/release/app-release.apk suporte-remoto.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suporte-remoto-apk
+          path: suporte-remoto.apk
+
+      - name: Publicar em Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Suporte Remoto 1.0.${{ github.run_number }}
+          files: suporte-remoto.apk
+          make_latest: true
