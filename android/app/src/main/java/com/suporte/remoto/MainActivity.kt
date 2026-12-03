@@ -12,6 +12,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.text.InputFilter
 import android.text.InputType
 import android.util.TypedValue
@@ -23,6 +24,12 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Request
+import okhttp3.RequestBody
+import okio.BufferedSink
+import okio.source
+import org.json.JSONObject
 
 /**
  * Tela única do app.
@@ -35,6 +42,8 @@ class MainActivity : Activity() {
     private lateinit var codeInput: EditText
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
+    private lateinit var fileButton: Button
+    @Volatile private var uploading = false
 
     private var pendingServer: String? = null
     private var pendingCode: String? = null
@@ -42,7 +51,13 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_CAPTURE = 1001
         private const val REQ_NOTIF = 1002
+        private const val REQ_FILE = 1003
         private const val PREFS = "suporte"
+        private const val MAX_FILE_BYTES = 50L * 1024 * 1024
+        const val ACTION_PICK_FILE = "com.suporte.remoto.PICK_FILE"
+
+        /** Preenchido enquanto esta tela está aberta: o serviço chama para abrir o seletor na hora. */
+        @Volatile var fileRequestHandler: (() -> Unit)? = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,17 +75,24 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         CaptureService.statusListener = { msg, running -> runOnUiThread { showStatus(msg, running) } }
+        fileRequestHandler = { runOnUiThread { openFilePicker() } }
         showStatus(CaptureService.lastStatus, CaptureService.isRunning)
     }
 
     override fun onPause() {
         super.onPause()
         CaptureService.statusListener = null
+        fileRequestHandler = null
     }
 
     // ---------- Link recebido ----------
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.action == ACTION_PICK_FILE) {
+            intent.action = null
+            openFilePicker()
+            return
+        }
         val data: Uri = intent.data ?: return
         if (data.scheme != "suporteremoto") return
         val server = data.getQueryParameter("server")?.trim().orEmpty()
@@ -111,11 +133,16 @@ class MainActivity : Activity() {
         pendingServer = server
         pendingCode = code
 
-        // Android 13+: permissão para mostrar a notificação "compartilhando tela"
+        // Android 13+: notificações. Android 9 ou anterior: salvar arquivos recebidos.
+        val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        ) needed += Manifest.permission.POST_NOTIFICATIONS
+        if (Build.VERSION.SDK_INT <= 28 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) needed += Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), REQ_NOTIF)
             return
         }
         askCapturePermission()
@@ -135,6 +162,11 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) uploadFile(uri)
+            return
+        }
         if (requestCode != REQ_CAPTURE) return
         val server = pendingServer
         val code = pendingCode
@@ -155,11 +187,105 @@ class MainActivity : Activity() {
         startButton.postDelayed({ moveTaskToBack(true) }, 1200)
     }
 
+    // ---------- Arquivos ----------
+    private fun openFilePicker() {
+        if (!CaptureService.isRunning || CaptureService.currentHttpBase == null) {
+            toast("Inicie o suporte primeiro para poder enviar arquivos.")
+            return
+        }
+        if (uploading) {
+            toast("Aguarde: ainda estou enviando o arquivo anterior.")
+            return
+        }
+        val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try {
+            startActivityForResult(pick, REQ_FILE)
+        } catch (e: Exception) {
+            startActivityForResult(Intent.createChooser(
+                Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+                "Escolha o arquivo"), REQ_FILE)
+        }
+    }
+
+    private fun uploadFile(uri: Uri) {
+        val base = CaptureService.currentHttpBase
+        val code = CaptureService.currentCode
+        if (base == null || code == null) {
+            toast("O atendimento foi encerrado.")
+            return
+        }
+        var name = "arquivo"
+        var size = -1L
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val si = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (ni >= 0) c.getString(ni)?.let { name = it }
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                }
+            }
+        } catch (e: Exception) { }
+        if (size > MAX_FILE_BYTES) {
+            toast("Arquivo muito grande. O limite é 50 MB.")
+            return
+        }
+        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+        val body = object : RequestBody() {
+            override fun contentType() = mime.toMediaTypeOrNull()
+            override fun contentLength() = size
+            override fun writeTo(sink: BufferedSink) {
+                val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("Arquivo indisponível")
+                input.use { sink.writeAll(it.source()) }
+            }
+        }
+        val request = Request.Builder()
+            .url("$base/api/device/upload/$code")
+            .header("X-File-Name", Uri.encode(name))
+            .post(body)
+            .build()
+
+        uploading = true
+        statusText.text = "Enviando \"$name\" ao suporte…"
+        Thread {
+            val result = try {
+                CaptureService.http.newCall(request).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        null
+                    } else {
+                        val msg = try {
+                            JSONObject(resp.body?.string() ?: "").optString("error")
+                        } catch (e: Exception) {
+                            ""
+                        }
+                        if (msg.isBlank()) "Erro ${resp.code}" else msg
+                    }
+                }
+            } catch (e: Exception) {
+                "Falha de conexão. Tente de novo."
+            }
+            runOnUiThread {
+                uploading = false
+                if (result == null) {
+                    statusText.text = "Arquivo \"$name\" enviado ao suporte ✓"
+                    toast("Arquivo enviado ao suporte ✓")
+                } else {
+                    statusText.text = "Não foi possível enviar o arquivo: $result"
+                    toast("Não foi possível enviar: $result")
+                }
+            }
+        }.start()
+    }
+
     // ---------- Interface ----------
     private fun showStatus(msg: String, running: Boolean) {
         statusText.text = msg
         stopButton.visibility = if (running) View.VISIBLE else View.GONE
         startButton.visibility = if (running) View.GONE else View.VISIBLE
+        fileButton.visibility = if (running) View.VISIBLE else View.GONE
         codeInput.isEnabled = !running
     }
 
@@ -207,6 +333,12 @@ class MainActivity : Activity() {
         }
         root.addView(startButton, lp(top = dp(20)))
 
+        fileButton = bigButton("Enviar arquivo ao suporte", "#FFFFFF", "#1F6FEB").apply {
+            visibility = View.GONE
+            setOnClickListener { openFilePicker() }
+        }
+        root.addView(fileButton, lp(top = dp(20)))
+
         stopButton = bigButton("Parar de compartilhar", "#FFFFFF", "#C62828").apply {
             visibility = View.GONE
             setOnClickListener {
@@ -214,7 +346,7 @@ class MainActivity : Activity() {
                 showStatus("Compartilhamento encerrado.", false)
             }
         }
-        root.addView(stopButton, lp(top = dp(20)))
+        root.addView(stopButton, lp(top = dp(12)))
 
         statusText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)

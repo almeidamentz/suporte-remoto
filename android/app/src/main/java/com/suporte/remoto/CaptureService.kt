@@ -4,8 +4,14 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.DownloadManager
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Environment
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
@@ -33,6 +39,7 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -51,6 +58,8 @@ class CaptureService : Service() {
 
         @Volatile var isRunning = false
         @Volatile var currentCode: String? = null
+        /** Endereço HTTP do servidor (ex.: https://suporte.onrender.com) para enviar arquivos. */
+        @Volatile var currentHttpBase: String? = null
         @Volatile var lastStatus = "Abra o link enviado pelo suporte ou digite o código."
         @Volatile var statusListener: ((String, Boolean) -> Unit)? = null
         @Volatile private var instance: CaptureService? = null
@@ -60,6 +69,7 @@ class CaptureService : Service() {
         private const val CH_MSG = "mensagens"
         private const val NOTIF_ID = 1
         private const val MSG_NOTIF_ID = 2
+        private const val REQ_NOTIF_ID = 3
 
         // Ajustes de qualidade x consumo de dados
         private const val FRAME_INTERVAL_MS = 200L   // até 5 imagens por segundo
@@ -68,7 +78,7 @@ class CaptureService : Service() {
         private const val MAX_QUEUE_BYTES = 400_000L  // rede lenta: pula quadros
         private const val KEEPALIVE_MS = 2000L        // reenvia a última imagem se a tela estiver parada
 
-        private val http: OkHttpClient by lazy {
+        val http: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .pingInterval(20, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -102,6 +112,27 @@ class CaptureService : Service() {
     private var lastSent = 0L
     private var tickCount = 0
     private val out = ByteArrayOutputStream(256 * 1024)
+
+    // Downloads em andamento: id do DownloadManager -> nome do arquivo
+    private val downloads = ConcurrentHashMap<Long, String>()
+    private var receiverRegistered = false
+    private val downloadReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
+            val name = downloads.remove(id) ?: return
+            var ok = false
+            try {
+                val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
+                    if (c.moveToFirst()) {
+                        ok = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) ==
+                            DownloadManager.STATUS_SUCCESSFUL
+                    }
+                }
+            } catch (e: Exception) { }
+            ws?.send(JSONObject().put("type", "file_saved").put("name", name).put("ok", ok).toString())
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -144,6 +175,13 @@ class CaptureService : Service() {
         instance = this
         isRunning = true
         currentCode = code
+        currentHttpBase = server.replaceFirst("wss://", "https://").replaceFirst("ws://", "http://")
+            .substringBefore("?").removeSuffix("/").removeSuffix("/ws")
+
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED)
+        else registerReceiver(downloadReceiver, filter)
+        receiverRegistered = true
 
         val t = HandlerThread("captura").also { it.start() }
         thread = t
@@ -309,6 +347,8 @@ class CaptureService : Service() {
                         )
                     }
                     "message" -> showMessage(msg.optString("text"))
+                    "file" -> msg.optJSONObject("file")?.let { receiveFile(it) }
+                    "request_file" -> onFileRequested()
                     "stop" -> {
                         fatal = true
                         setStatus("Atendimento encerrado pelo suporte.", false)
@@ -438,10 +478,70 @@ class CaptureService : Service() {
         mainHandler.post { Toast.makeText(this, "Suporte: $text", Toast.LENGTH_LONG).show() }
     }
 
+    // ---------- Arquivos ----------
+    /** Baixa o arquivo enviado pelo técnico para Downloads/Suporte. */
+    private fun receiveFile(f: JSONObject) {
+        val url = f.optString("url")
+        val name = f.optString("name", "arquivo").replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "arquivo" }
+        if (!url.startsWith("http")) return
+        try {
+            val req = DownloadManager.Request(Uri.parse(url))
+                .setTitle(name)
+                .setDescription("Arquivo enviado pelo suporte")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Suporte/$name")
+            val mime = f.optString("mime")
+            if (mime.isNotBlank() && mime != "application/octet-stream") req.setMimeType(mime)
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            downloads[dm.enqueue(req)] = f.optString("name", name)
+            mainHandler.post { Toast.makeText(this, "Recebendo arquivo do suporte: $name", Toast.LENGTH_LONG).show() }
+        } catch (e: Exception) {
+            Log.e(TAG, "Falha ao baixar arquivo", e)
+            ws?.send(JSONObject().put("type", "file_saved").put("name", f.optString("name")).put("ok", false).toString())
+            mainHandler.post {
+                Toast.makeText(this, "Não foi possível salvar o arquivo. Verifique a permissão de armazenamento.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** O técnico pediu um arquivo: abre o seletor (se o app estiver aberto) ou avisa por notificação. */
+    private fun onFileRequested() {
+        val open = MainActivity.fileRequestHandler
+        if (open != null) {
+            mainHandler.post { open() }
+            return
+        }
+        val pi = PendingIntent.getActivity(
+            this, 2,
+            Intent(this, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_PICK_FILE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val b = builder(CH_MSG)
+            .setSmallIcon(R.drawable.ic_notif)
+            .setContentTitle("O suporte pediu um arquivo")
+            .setContentText("Toque aqui para escolher o arquivo e enviar.")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+        if (Build.VERSION.SDK_INT < 26) {
+            @Suppress("DEPRECATION")
+            b.setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_ALL)
+        }
+        try {
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(REQ_NOTIF_ID, b.build())
+        } catch (e: Exception) { }
+        mainHandler.post { Toast.makeText(this, "O suporte pediu um arquivo. Toque na notificação.", Toast.LENGTH_LONG).show() }
+    }
+
     // ---------- Encerramento ----------
     override fun onDestroy() {
         stopping = true
         handler?.removeCallbacksAndMessages(null)
+        if (receiverRegistered) {
+            try { unregisterReceiver(downloadReceiver) } catch (e: Exception) { }
+            receiverRegistered = false
+        }
         try {
             ws?.send("{\"type\":\"bye\"}")
             ws?.close(1000, "bye")
@@ -457,6 +557,7 @@ class CaptureService : Service() {
             instance = null
             isRunning = false
             currentCode = null
+            currentHttpBase = null
             if (!fatal) lastStatus = "Compartilhamento encerrado."
             statusListener?.invoke(lastStatus, false)
         }

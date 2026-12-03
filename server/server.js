@@ -18,6 +18,10 @@ const APP_SCHEME = process.env.APP_SCHEME || "suporteremoto";
 const APK_URL = process.env.APK_URL || ""; // ex.: https://github.com/usuario/repo/releases/latest/download/suporte-remoto.apk
 const SESSION_IDLE_MIN = parseInt(process.env.SESSION_IDLE_MIN || "30", 10);
 const TOKEN_HOURS = 12;
+const MAX_FILE_MB = parseInt(process.env.MAX_FILE_MB || "50", 10);
+const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
+const MAX_TOTAL_FILE_BYTES = parseInt(process.env.MAX_TOTAL_FILE_MB || "200", 10) * 1024 * 1024;
+const FILE_TTL_MIN = 30;
 
 if (!ADMIN_PASSWORD) {
   console.warn("ATENÇÃO: defina a variável ADMIN_PASSWORD. Sem ela ninguém consegue entrar no painel.");
@@ -119,6 +123,70 @@ function broadcastViewers(s, obj) {
   for (const v of s.viewers) if (v.readyState === 1) v.send(msg);
 }
 
+// ---------- Arquivos (ficam só na memória, por 30 minutos) ----------
+// id -> { id, code, name, mime, size, buf, token, from: "tecnico"|"celular", expires }
+const files = new Map();
+
+function filesTotal() {
+  let t = 0;
+  for (const f of files.values()) t += f.size;
+  return t;
+}
+
+function cleanFileName(name) {
+  let n = String(name || "arquivo").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim();
+  if (!n || n === "." || n === "..") n = "arquivo";
+  return n.slice(0, 120);
+}
+
+function decodeHeaderName(v) {
+  try { return decodeURIComponent(v || ""); } catch { return v || ""; }
+}
+
+function readBinary(req, limit) {
+  return new Promise((resolve, reject) => {
+    const declared = parseInt(req.headers["content-length"] || "0", 10);
+    if (declared > limit) { const e = new Error("too large"); e.status = 413; return reject(e); }
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > limit) { const e = new Error("too large"); e.status = 413; req.destroy(); return reject(e); }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks, size)));
+    req.on("error", reject);
+  });
+}
+
+function storeFile(code, name, mime, buf, from) {
+  mime = String(mime || "").split(";")[0].trim().toLowerCase();
+  const id = crypto.randomBytes(8).toString("hex");
+  const token = crypto.randomBytes(18).toString("hex");
+  const f = {
+    id, code, token, from,
+    name: cleanFileName(name),
+    mime: (mime && /^[\w.+-]+\/[\w.+-]+$/.test(mime)) ? mime : "application/octet-stream",
+    size: buf.length, buf,
+    expires: Date.now() + FILE_TTL_MIN * 60 * 1000,
+  };
+  files.set(id, f);
+  return f;
+}
+
+function fileInfo(f, base) {
+  return { id: f.id, name: f.name, size: f.size, mime: f.mime, url: (base || "") + "/f/" + f.id + "/" + f.token };
+}
+
+function deleteSessionFiles(code) {
+  for (const [id, f] of files) if (f.code === code) files.delete(id);
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, f] of files) if (f.expires < now) files.delete(id);
+}, 60 * 1000);
+
 function endSession(s, reason) {
   broadcastViewers(s, { type: "ended", reason });
   if (s.device && s.device.readyState === 1) {
@@ -127,6 +195,7 @@ function endSession(s, reason) {
   }
   for (const v of s.viewers) v.close(1000, "ended");
   sessions.delete(s.code);
+  deleteSessionFiles(s.code);
 }
 
 setInterval(() => {
@@ -203,6 +272,38 @@ const server = http.createServer(async (req, res) => {
       return sendHtml(res, "<h2>O aplicativo ainda não foi publicado. Avise o suporte.</h2>", 404);
     }
 
+    // Download de arquivo (link com token secreto)
+    const fMatch = p.match(/^\/f\/([0-9a-f]{16})\/([0-9a-f]{36})$/);
+    if (fMatch && req.method === "GET") {
+      const f = files.get(fMatch[1]);
+      if (!f || !safeEqual(f.token, fMatch[2]) || f.expires < Date.now()) {
+        return sendHtml(res, "<h2>Arquivo expirado ou inexistente.</h2>", 404);
+      }
+      const ascii = f.name.replace(/[^\x20-\x7e]/g, "_").replace(/"/g, "'");
+      res.writeHead(200, {
+        "Content-Type": f.mime,
+        "Content-Length": f.size,
+        "Content-Disposition": `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      return res.end(f.buf);
+    }
+
+    // Celular envia arquivo ao suporte: POST /api/device/upload/123456
+    const devUp = p.match(/^\/api\/device\/upload\/(\d{6})$/);
+    if (devUp && req.method === "POST") {
+      const s = sessions.get(devUp[1]);
+      if (!s || !s.device) return sendJson(res, 403, { error: "Atendimento não está ativo." });
+      if (filesTotal() > MAX_TOTAL_FILE_BYTES) return sendJson(res, 507, { error: "Servidor cheio. Tente em alguns minutos." });
+      const buf = await readBinary(req, MAX_FILE_BYTES);
+      if (!buf.length) return sendJson(res, 400, { error: "Arquivo vazio." });
+      const f = storeFile(s.code, decodeHeaderName(req.headers["x-file-name"]), req.headers["content-type"], buf, "celular");
+      s.lastActivity = Date.now();
+      broadcastViewers(s, { type: "file_from_device", file: fileInfo(f) });
+      return sendJson(res, 200, { ok: true });
+    }
+
     // ----- API -----
     if (p === "/api/login" && req.method === "POST") {
       if (loginBlocked(ip)) return sendJson(res, 429, { error: "Muitas tentativas. Aguarde 5 minutos." });
@@ -229,6 +330,21 @@ const server = http.createServer(async (req, res) => {
         sessions.set(code, s);
         return sendJson(res, 200, { ...sessionSummary(s), link: baseUrl(req) + "/j/" + code });
       }
+      // Técnico envia arquivo ao celular: POST /api/sessions/123456/files
+      const up = p.match(/^\/api\/sessions\/(\d{6})\/files$/);
+      if (up && req.method === "POST") {
+        const s = sessions.get(up[1]);
+        if (!s) return sendJson(res, 404, { error: "Atendimento não encontrado." });
+        if (!s.device || s.device.readyState !== 1) return sendJson(res, 409, { error: "O celular não está conectado." });
+        if (filesTotal() > MAX_TOTAL_FILE_BYTES) return sendJson(res, 507, { error: "Servidor cheio. Tente em alguns minutos." });
+        const buf = await readBinary(req, MAX_FILE_BYTES);
+        if (!buf.length) return sendJson(res, 400, { error: "Arquivo vazio." });
+        const f = storeFile(s.code, decodeHeaderName(req.headers["x-file-name"]), req.headers["content-type"], buf, "tecnico");
+        s.lastActivity = Date.now();
+        s.device.send(JSON.stringify({ type: "file", file: fileInfo(f, baseUrl(req)) }));
+        return sendJson(res, 200, { ok: true, file: fileInfo(f) });
+      }
+
       const del = p.match(/^\/api\/sessions\/(\d{6})$/);
       if (del && req.method === "DELETE") {
         const s = sessions.get(del[1]);
@@ -241,8 +357,9 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Não encontrado");
   } catch (err) {
+    if (err && err.status === 413) return sendJson(res, 413, { error: `Arquivo maior que ${MAX_FILE_MB} MB.` });
     console.error(err);
-    sendJson(res, 400, { error: "Requisição inválida." });
+    if (!res.headersSent) sendJson(res, 400, { error: "Requisição inválida." });
   }
 });
 
@@ -279,6 +396,9 @@ wss.on("connection", (ws, req) => {
       s.lastActivity = Date.now();
       // Mensagens do técnico para o celular
       if (msg.type === "stop") return endSession(s, "encerrada pelo técnico");
+      if (msg.type === "request_file" && s.device && s.device.readyState === 1) {
+        s.device.send(JSON.stringify({ type: "request_file" }));
+      }
       if (msg.type === "message" && s.device && s.device.readyState === 1) {
         s.device.send(JSON.stringify({ type: "message", text: String(msg.text || "").slice(0, 300) }));
       }
@@ -319,6 +439,8 @@ wss.on("connection", (ws, req) => {
           height: msg.height | 0,
         };
         broadcastViewers(s, { type: "info", info: s.info });
+      } else if (msg.type === "file_saved") {
+        broadcastViewers(s, { type: "file_saved", name: String(msg.name || "").slice(0, 120), ok: !!msg.ok });
       } else if (msg.type === "bye") {
         broadcastViewers(s, { type: "status", deviceConnected: false, info: s.info, reason: "O colaborador parou o compartilhamento." });
       }
