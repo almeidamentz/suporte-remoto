@@ -53,7 +53,6 @@ class MainActivity : Activity() {
         private const val REQ_NOTIF = 1002
         private const val REQ_FILE = 1003
         private const val PREFS = "suporte"
-        private const val MAX_FILE_BYTES = 50L * 1024 * 1024
         const val ACTION_PICK_FILE = "com.suporte.remoto.PICK_FILE"
 
         /** Preenchido enquanto esta tela está aberta: o serviço chama para abrir o seletor na hora. */
@@ -229,10 +228,6 @@ class MainActivity : Activity() {
                 }
             }
         } catch (e: Exception) { }
-        if (size > MAX_FILE_BYTES) {
-            toast("Arquivo muito grande. O limite é 50 MB.")
-            return
-        }
         val mime = contentResolver.getType(uri) ?: "application/octet-stream"
         val body = object : RequestBody() {
             override fun contentType() = mime.toMediaTypeOrNull()

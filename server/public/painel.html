@@ -165,7 +165,7 @@
             <input type="file" id="fileInput" class="hidden">
             <button id="sendFileBtn">Enviar arquivo ao celular</button>
             <button id="askFileBtn">Pedir arquivo ao colaborador</button>
-            <div class="hint">Até 50 MB. Você também pode arrastar um arquivo para cima da tela do celular.</div>
+            <div class="hint">Até {{MAX_FILE_MB}} MB por arquivo. Dica: arraste o arquivo para cima da tela do celular.</div>
             <div id="fileList"></div>
           </div>
         </div>
@@ -382,7 +382,7 @@
   };
 
   // ---- Arquivos ----
-  const MAX_MB = 50;
+  const MAX_MB = parseInt("{{MAX_FILE_MB}}", 10) || 200;
   function fmtSize(b) {
     if (b < 1024) return b + " B";
     if (b < 1024 * 1024) return (b / 1024).toFixed(0) + " KB";

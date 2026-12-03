@@ -6,6 +6,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const os = require("os");
 const { WebSocketServer } = require("ws");
 
 // ---------- Configuração (variáveis de ambiente) ----------
@@ -18,9 +19,14 @@ const APP_SCHEME = process.env.APP_SCHEME || "suporteremoto";
 const APK_URL = process.env.APK_URL || ""; // ex.: https://github.com/usuario/repo/releases/latest/download/suporte-remoto.apk
 const SESSION_IDLE_MIN = parseInt(process.env.SESSION_IDLE_MIN || "30", 10);
 const TOKEN_HOURS = 12;
-const MAX_FILE_MB = parseInt(process.env.MAX_FILE_MB || "50", 10);
+// Tamanho máximo de cada arquivo (MB). Ajuste no Render > Environment > MAX_FILE_MB
+const MAX_FILE_MB = parseInt(process.env.MAX_FILE_MB || "200", 10);
 const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
-const MAX_TOTAL_FILE_BYTES = parseInt(process.env.MAX_TOTAL_FILE_MB || "200", 10) * 1024 * 1024;
+// Espaço total em disco para arquivos em trânsito (MB)
+const MAX_TOTAL_FILE_BYTES = parseInt(process.env.MAX_TOTAL_FILE_MB || "1500", 10) * 1024 * 1024;
+const FILES_DIR = path.join(os.tmpdir(), "suporte-arquivos");
+fs.rmSync(FILES_DIR, { recursive: true, force: true });
+fs.mkdirSync(FILES_DIR, { recursive: true });
 const FILE_TTL_MIN = 30;
 
 if (!ADMIN_PASSWORD) {
@@ -123,12 +129,13 @@ function broadcastViewers(s, obj) {
   for (const v of s.viewers) if (v.readyState === 1) v.send(msg);
 }
 
-// ---------- Arquivos (ficam só na memória, por 30 minutos) ----------
-// id -> { id, code, name, mime, size, buf, token, from: "tecnico"|"celular", expires }
+// ---------- Arquivos (gravados em disco temporário, por 30 minutos) ----------
+// id -> { id, code, name, mime, size, file, token, from: "tecnico"|"celular", expires }
 const files = new Map();
+let reservedBytes = 0; // uploads em andamento
 
 function filesTotal() {
-  let t = 0;
+  let t = reservedBytes;
   for (const f of files.values()) t += f.size;
   return t;
 }
@@ -143,35 +150,67 @@ function decodeHeaderName(v) {
   try { return decodeURIComponent(v || ""); } catch { return v || ""; }
 }
 
-function readBinary(req, limit) {
+/** Grava o corpo da requisição em disco, sem carregar tudo na memória. */
+function saveUpload(req, limit) {
   return new Promise((resolve, reject) => {
     const declared = parseInt(req.headers["content-length"] || "0", 10);
     if (declared > limit) { const e = new Error("too large"); e.status = 413; return reject(e); }
-    const chunks = [];
+    if (filesTotal() + Math.max(declared, 0) > MAX_TOTAL_FILE_BYTES) {
+      const e = new Error("full"); e.status = 507; return reject(e);
+    }
+    const id = crypto.randomBytes(8).toString("hex");
+    const file = path.join(FILES_DIR, id);
+    const out = fs.createWriteStream(file);
+    const reserve = Math.max(declared, 0);
+    reservedBytes += reserve;
     let size = 0;
+    let failed = false;
+    const fail = (e) => {
+      if (failed) return;
+      failed = true;
+      reservedBytes -= reserve;
+      out.destroy();
+      fs.rm(file, { force: true }, () => {});
+      reject(e);
+    };
     req.on("data", (c) => {
       size += c.length;
-      if (size > limit) { const e = new Error("too large"); e.status = 413; req.destroy(); return reject(e); }
-      chunks.push(c);
+      if (size > limit) {
+        const e = new Error("too large"); e.status = 413;
+        req.unpipe(out);
+        fail(e);
+        req.resume();
+      }
     });
-    req.on("end", () => resolve(Buffer.concat(chunks, size)));
-    req.on("error", reject);
+    req.on("aborted", () => fail(new Error("aborted")));
+    req.on("error", fail);
+    out.on("error", fail);
+    out.on("finish", () => {
+      if (failed) return;
+      reservedBytes -= reserve;
+      resolve({ id, file, size });
+    });
+    req.pipe(out);
   });
 }
 
-function storeFile(code, name, mime, buf, from) {
+function storeFile(code, name, mime, up, from) {
   mime = String(mime || "").split(";")[0].trim().toLowerCase();
-  const id = crypto.randomBytes(8).toString("hex");
-  const token = crypto.randomBytes(18).toString("hex");
   const f = {
-    id, code, token, from,
+    id: up.id, code, from,
+    token: crypto.randomBytes(18).toString("hex"),
     name: cleanFileName(name),
     mime: (mime && /^[\w.+-]+\/[\w.+-]+$/.test(mime)) ? mime : "application/octet-stream",
-    size: buf.length, buf,
+    size: up.size, file: up.file,
     expires: Date.now() + FILE_TTL_MIN * 60 * 1000,
   };
-  files.set(id, f);
+  files.set(f.id, f);
   return f;
+}
+
+function removeFile(f) {
+  files.delete(f.id);
+  fs.rm(f.file, { force: true }, () => {});
 }
 
 function fileInfo(f, base) {
@@ -179,12 +218,12 @@ function fileInfo(f, base) {
 }
 
 function deleteSessionFiles(code) {
-  for (const [id, f] of files) if (f.code === code) files.delete(id);
+  for (const f of [...files.values()]) if (f.code === code) removeFile(f);
 }
 
 setInterval(() => {
   const now = Date.now();
-  for (const [id, f] of files) if (f.expires < now) files.delete(id);
+  for (const f of [...files.values()]) if (f.expires < now) removeFile(f);
 }, 60 * 1000);
 
 function endSession(s, reason) {
@@ -234,7 +273,7 @@ const server = http.createServer(async (req, res) => {
 
     // Painel do técnico
     if (p === "/" && req.method === "GET") {
-      return sendHtml(res, renderTemplate("painel.html", { COMPANY_NAME: escapeHtml(COMPANY_NAME) }));
+      return sendHtml(res, renderTemplate("painel.html", { COMPANY_NAME: escapeHtml(COMPANY_NAME), MAX_FILE_MB: String(MAX_FILE_MB) }));
     }
 
     // Link que o colaborador recebe
@@ -287,7 +326,7 @@ const server = http.createServer(async (req, res) => {
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
       });
-      return res.end(f.buf);
+      return fs.createReadStream(f.file).on("error", () => res.destroy()).pipe(res);
     }
 
     // Celular envia arquivo ao suporte: POST /api/device/upload/123456
@@ -295,10 +334,10 @@ const server = http.createServer(async (req, res) => {
     if (devUp && req.method === "POST") {
       const s = sessions.get(devUp[1]);
       if (!s || !s.device) return sendJson(res, 403, { error: "Atendimento não está ativo." });
-      if (filesTotal() > MAX_TOTAL_FILE_BYTES) return sendJson(res, 507, { error: "Servidor cheio. Tente em alguns minutos." });
-      const buf = await readBinary(req, MAX_FILE_BYTES);
-      if (!buf.length) return sendJson(res, 400, { error: "Arquivo vazio." });
-      const f = storeFile(s.code, decodeHeaderName(req.headers["x-file-name"]), req.headers["content-type"], buf, "celular");
+      const up = await saveUpload(req, MAX_FILE_BYTES);
+      if (!up.size) { fs.rm(up.file, { force: true }, () => {}); return sendJson(res, 400, { error: "Arquivo vazio." }); }
+      if (!sessions.has(s.code)) { fs.rm(up.file, { force: true }, () => {}); return sendJson(res, 410, { error: "Atendimento encerrado." }); }
+      const f = storeFile(s.code, decodeHeaderName(req.headers["x-file-name"]), req.headers["content-type"], up, "celular");
       s.lastActivity = Date.now();
       broadcastViewers(s, { type: "file_from_device", file: fileInfo(f) });
       return sendJson(res, 200, { ok: true });
@@ -331,15 +370,18 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ...sessionSummary(s), link: baseUrl(req) + "/j/" + code });
       }
       // Técnico envia arquivo ao celular: POST /api/sessions/123456/files
-      const up = p.match(/^\/api\/sessions\/(\d{6})\/files$/);
-      if (up && req.method === "POST") {
-        const s = sessions.get(up[1]);
+      const upMatch = p.match(/^\/api\/sessions\/(\d{6})\/files$/);
+      if (upMatch && req.method === "POST") {
+        const s = sessions.get(upMatch[1]);
         if (!s) return sendJson(res, 404, { error: "Atendimento não encontrado." });
         if (!s.device || s.device.readyState !== 1) return sendJson(res, 409, { error: "O celular não está conectado." });
-        if (filesTotal() > MAX_TOTAL_FILE_BYTES) return sendJson(res, 507, { error: "Servidor cheio. Tente em alguns minutos." });
-        const buf = await readBinary(req, MAX_FILE_BYTES);
-        if (!buf.length) return sendJson(res, 400, { error: "Arquivo vazio." });
-        const f = storeFile(s.code, decodeHeaderName(req.headers["x-file-name"]), req.headers["content-type"], buf, "tecnico");
+        const up = await saveUpload(req, MAX_FILE_BYTES);
+        if (!up.size) { fs.rm(up.file, { force: true }, () => {}); return sendJson(res, 400, { error: "Arquivo vazio." }); }
+        if (!sessions.has(s.code) || !s.device || s.device.readyState !== 1) {
+          fs.rm(up.file, { force: true }, () => {});
+          return sendJson(res, 409, { error: "O celular desconectou durante o envio." });
+        }
+        const f = storeFile(s.code, decodeHeaderName(req.headers["x-file-name"]), req.headers["content-type"], up, "tecnico");
         s.lastActivity = Date.now();
         s.device.send(JSON.stringify({ type: "file", file: fileInfo(f, baseUrl(req)) }));
         return sendJson(res, 200, { ok: true, file: fileInfo(f) });
@@ -358,6 +400,8 @@ const server = http.createServer(async (req, res) => {
     res.end("Não encontrado");
   } catch (err) {
     if (err && err.status === 413) return sendJson(res, 413, { error: `Arquivo maior que ${MAX_FILE_MB} MB.` });
+    if (err && err.status === 507) return sendJson(res, 507, { error: "Servidor sem espaço no momento. Tente em alguns minutos." });
+    if (err && err.message === "aborted") return;
     console.error(err);
     if (!res.headersSent) sendJson(res, 400, { error: "Requisição inválida." });
   }
@@ -440,7 +484,13 @@ wss.on("connection", (ws, req) => {
         };
         broadcastViewers(s, { type: "info", info: s.info });
       } else if (msg.type === "file_saved") {
-        broadcastViewers(s, { type: "file_saved", name: String(msg.name || "").slice(0, 120), ok: !!msg.ok });
+        const name = String(msg.name || "").slice(0, 120);
+        // Celular já baixou: apaga o arquivo do servidor na hora
+        if (msg.ok) {
+          const f = [...files.values()].reverse().find((x) => x.code === s.code && x.from === "tecnico" && x.name === cleanFileName(name));
+          if (f) removeFile(f);
+        }
+        broadcastViewers(s, { type: "file_saved", name, ok: !!msg.ok });
       } else if (msg.type === "bye") {
         broadcastViewers(s, { type: "status", deviceConnected: false, info: s.info, reason: "O colaborador parou o compartilhamento." });
       }
@@ -466,5 +516,9 @@ setInterval(() => {
     try { ws.ping(); } catch {}
   }
 }, 25 * 1000);
+
+// Uploads grandes em conexões lentas: não derrubar após 5 minutos
+server.requestTimeout = 0;
+server.headersTimeout = 60 * 1000;
 
 server.listen(PORT, () => console.log(`Suporte Remoto rodando na porta ${PORT}`));
