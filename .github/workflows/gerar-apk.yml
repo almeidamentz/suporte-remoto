@@ -28,13 +28,20 @@ jobs:
       - name: Preparar chave de assinatura
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
-            echo "KEYSTORE_FILE=$RUNNER_TEMP/keystore.jks" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Segredo KEYSTORE_BASE64 não configurado. O APK sairá com assinatura temporária."
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Segredo KEYSTORE_BASE64 não configurado."
+            exit 1
           fi
+          # Remove espaços e quebras de linha que entram ao copiar e colar
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n\t' | base64 -d > "$RUNNER_TEMP/keystore.jks"
+          echo "Tamanho da chave: $(wc -c < "$RUNNER_TEMP/keystore.jks") bytes (esperado: 2634)"
+          if ! keytool -list -keystore "$RUNNER_TEMP/keystore.jks" -storepass "$KEYSTORE_PASSWORD" -alias suporte > /dev/null 2>&1; then
+            echo "::error::A chave não abriu. Cadastre de novo o segredo KEYSTORE_BASE64 (todo o conteúdo do arquivo) e confira o KEYSTORE_PASSWORD."
+            exit 1
+          fi
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/keystore.jks" >> "$GITHUB_ENV"
 
       - name: Compilar
         env:
